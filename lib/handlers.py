@@ -53,23 +53,24 @@ def build_main_menu() -> dict:
     mode = get_order_mode()
     silent = is_silent_mode()
     return inline_keyboard([
-        [{"text": "➕ চ্যানেল যোগ", "callback_data": "add_channel"},
-         {"text": "➖ চ্যানেল বাদ", "callback_data": "remove_channel"}],
-        [{"text": "📋 চ্যানেল লিস্ট", "callback_data": "list_channels"},
-         {"text": "📁 ক্যাটাগরি", "callback_data": "manage_categories"}],
-        [{"text": "⏰ শিডিউল পোস্ট", "callback_data": "schedule_menu"}],
+        [{"text": "➕ চ্যানেল যোগ", "callback_data": "add_channel", "style": "success"},
+         {"text": "➖ চ্যানেল বাদ", "callback_data": "remove_channel", "style": "danger"}],
+        [{"text": "📋 চ্যানেল লিস্ট", "callback_data": "list_channels", "style": "primary"},
+         {"text": "📁 ক্যাটাগরি", "callback_data": "manage_categories", "style": "primary"}],
+        [{"text": "⏰ শিডিউল পোস্ট", "callback_data": "schedule_menu", "style": "primary"}],
         [{"text": "✏️ হেডার সেট", "callback_data": "set_header"},
          {"text": "✏️ ফুটার সেট", "callback_data": "set_footer"}],
         [{"text": "👁 হেডার/ফুটার দেখাও", "callback_data": "view_hf"}],
-        [{"text": f"🔄 অর্ডার: {order_label(mode)}", "callback_data": "toggle_order"}],
-        [{"text": f"🔕 সাইলেন্ট মোড: {silent_label(silent)}", "callback_data": "toggle_silent"}],
+        [{"text": f"🔄 অর্ডার: {order_label(mode)}", "callback_data": "toggle_order", "style": "primary"}],
+        [{"text": f"🔕 সাইলেন্ট মোড: {silent_label(silent)}", "callback_data": "toggle_silent",
+          "style": "success" if silent else "danger"}],
         [{"text": "❓ সাহায্য", "callback_data": "help"}],
     ])
 
 
 VIDEO_CONFIRM = inline_keyboard([
-    [{"text": "✅ পোস্ট করো", "callback_data": "confirm_video"},
-     {"text": "❌ বাতিল", "callback_data": "cancel_video"}],
+    [{"text": "✅ পোস্ট করো", "callback_data": "confirm_video", "style": "success"},
+     {"text": "❌ বাতিল", "callback_data": "cancel_video", "style": "danger"}],
 ])
 
 
@@ -157,17 +158,17 @@ def build_post_category_keyboard() -> dict:
         counts[cat] = counts.get(cat, 0) + 1
 
     rows = [
-        [{"text": f"📢 সব চ্যানেলে পোস্ট করো ({len(all_channels)})", "callback_data": "post_cat:all"}]
+        [{"text": f"📢 সব চ্যানেলে পোস্ট করো ({len(all_channels)})", "callback_data": "post_cat:all", "style": "success"}]
     ]
     for cat in categories:
         cnt = counts.get(cat["name"], 0)
-        rows.append([{"text": f"📁 {cat['name']} ({cnt})", "callback_data": f"post_cat:{cat['id']}"}])
+        rows.append([{"text": f"📁 {cat['name']} ({cnt})", "callback_data": f"post_cat:{cat['id']}", "style": "primary"}])
 
     default_cnt = counts.get(db.DEFAULT_CATEGORY, 0)
     if default_cnt > 0:
-        rows.append([{"text": f"📁 {db.DEFAULT_CATEGORY} ({default_cnt})", "callback_data": "post_cat:0"}])
+        rows.append([{"text": f"📁 {db.DEFAULT_CATEGORY} ({default_cnt})", "callback_data": "post_cat:0", "style": "primary"}])
 
-    rows.append([{"text": "❌ বাতিল", "callback_data": "cancel_video"}])
+    rows.append([{"text": "❌ বাতিল", "callback_data": "cancel_video", "style": "danger"}])
     return inline_keyboard(rows)
 
 
@@ -228,10 +229,10 @@ def show_categories_menu(chat_id) -> None:
         text += f"\n\n📁 {db.DEFAULT_CATEGORY}: {default_cnt}টি চ্যানেল"
 
     rows = [
-        [{"text": "➕ নতুন ক্যাটাগরি যোগ", "callback_data": "add_category"}],
+        [{"text": "➕ নতুন ক্যাটাগরি যোগ", "callback_data": "add_category", "style": "success"}],
     ]
     if categories:
-        rows.append([{"text": "➖ ক্যাটাগরি মুছুন", "callback_data": "delete_category_menu"}])
+        rows.append([{"text": "➖ ক্যাটাগরি মুছুন", "callback_data": "delete_category_menu", "style": "danger"}])
     rows.append([{"text": "🔙 মেইন মেনু", "callback_data": "main_menu"}])
 
     send_message(chat_id, text, reply_markup=inline_keyboard(rows))
@@ -241,9 +242,9 @@ def show_add_channel_category_picker(chat_id) -> None:
     categories = db.list_categories()
     rows = []
     for cat in categories:
-        rows.append([{"text": f"📁 {cat['name']}", "callback_data": f"pick_add_cat:{cat['id']}"}])
+        rows.append([{"text": f"📁 {cat['name']}", "callback_data": f"pick_add_cat:{cat['id']}", "style": "primary"}])
     rows.append([{"text": f"📁 {db.DEFAULT_CATEGORY} (ক্যাটাগরি ছাড়া)", "callback_data": "pick_add_cat:0"}])
-    rows.append([{"text": "➕ নতুন ক্যাটাগরি তৈরি", "callback_data": "add_category"}])
+    rows.append([{"text": "➕ নতুন ক্যাটাগরি তৈরি", "callback_data": "add_category", "style": "success"}])
     rows.append([{"text": "🔙 মেইন মেনু", "callback_data": "main_menu"}])
 
     send_message(chat_id, "নতুন চ্যানেলটি কোন ক্যাটাগরিতে যোগ করতে চাও?", reply_markup=inline_keyboard(rows))
@@ -265,10 +266,12 @@ def show_schedule_menu(chat_id) -> None:
         if sched:
             status_icon = "▶️" if sched["is_active"] else "⏸️"
             info = f"{cnt}টি | {format_interval(sched['interval_minutes'])} {status_icon}"
+            btn_style = "success" if sched["is_active"] else "primary"
         else:
             info = f"{cnt}টি | টাইম সেট নেই"
+            btn_style = "primary"
         label = f"📢 {cid} ({info})"
-        rows.append([{"text": label, "callback_data": f"sched_ch:{cid}"}])
+        rows.append([{"text": label, "callback_data": f"sched_ch:{cid}", "style": btn_style}])
 
     rows.append([{"text": "🔙 মেইন মেনু", "callback_data": "main_menu"}])
     send_message(
@@ -286,10 +289,12 @@ def show_channel_schedule_dashboard(chat_id, channel_id: str) -> None:
         interval_txt = format_interval(sched["interval_minutes"])
         status_txt = "চালু ✅" if sched["is_active"] else "বিরতি ⏸️"
         toggle_btn_text = "⏸️ বিরতি দাও" if sched["is_active"] else "▶️ চালু করো"
+        toggle_btn_style = "danger" if sched["is_active"] else "success"
     else:
         interval_txt = "সেট করা হয়নি"
         status_txt = "বন্ধ ⏸️"
         toggle_btn_text = "▶️ চালু করো (ডিফল্ট ১ ঘন্টা)"
+        toggle_btn_style = "success"
 
     text = (
         f"⏰ শিডিউল ড্যাশবোর্ড\n\n"
@@ -300,13 +305,13 @@ def show_channel_schedule_dashboard(chat_id, channel_id: str) -> None:
         "তুমি আগে পোস্ট যোগ করে পরে টাইম সেট করতে পারো, অথবা আগে টাইম সেট করে পরে পোস্ট যোগ করতে পারো।"
     )
     rows = [
-        [{"text": "📥 পোস্ট যোগ করো (কিউ মোড)", "callback_data": f"sched_add:{channel_id}"}],
-        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}"}],
-        [{"text": toggle_btn_text, "callback_data": f"sched_toggle:{channel_id}"}],
+        [{"text": "📥 পোস্ট যোগ করো (কিউ মোড)", "callback_data": f"sched_add:{channel_id}", "style": "success"}],
+        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}", "style": "primary"}],
+        [{"text": toggle_btn_text, "callback_data": f"sched_toggle:{channel_id}", "style": toggle_btn_style}],
     ]
     if pending_cnt > 0:
-        rows.append([{"text": "🚀 এখনই ১টা পোস্ট করো", "callback_data": f"sched_post_now:{channel_id}"}])
-        rows.append([{"text": "🗑️ কিউ খালি করো", "callback_data": f"sched_clear:{channel_id}"}])
+        rows.append([{"text": "🚀 এখনই ১টা পোস্ট করো", "callback_data": f"sched_post_now:{channel_id}", "style": "primary"}])
+        rows.append([{"text": "🗑️ কিউ খালি করো", "callback_data": f"sched_clear:{channel_id}", "style": "danger"}])
     rows.append([
         {"text": "🔙 চ্যানেল লিস্ট", "callback_data": "schedule_menu"},
         {"text": "🏠 মেইন মেনু", "callback_data": "main_menu"},
@@ -316,13 +321,13 @@ def show_channel_schedule_dashboard(chat_id, channel_id: str) -> None:
 
 def show_schedule_time_picker(chat_id, channel_id: str) -> None:
     rows = [
-        [{"text": "১৫ মিনিট", "callback_data": f"sched_set_t:15:{channel_id}"},
-         {"text": "৩০ মিনিট", "callback_data": f"sched_set_t:30:{channel_id}"}],
-        [{"text": "১ ঘন্টা", "callback_data": f"sched_set_t:60:{channel_id}"},
-         {"text": "২ ঘন্টা", "callback_data": f"sched_set_t:120:{channel_id}"}],
-        [{"text": "৩ ঘন্টা", "callback_data": f"sched_set_t:180:{channel_id}"},
-         {"text": "৬ ঘন্টা", "callback_data": f"sched_set_t:360:{channel_id}"}],
-        [{"text": "✏️ নিজের মতো টাইম লিখো", "callback_data": f"sched_custom_t:{channel_id}"}],
+        [{"text": "১৫ মিনিট", "callback_data": f"sched_set_t:15:{channel_id}", "style": "primary"},
+         {"text": "৩০ মিনিট", "callback_data": f"sched_set_t:30:{channel_id}", "style": "primary"}],
+        [{"text": "১ ঘন্টা", "callback_data": f"sched_set_t:60:{channel_id}", "style": "primary"},
+         {"text": "২ ঘন্টা", "callback_data": f"sched_set_t:120:{channel_id}", "style": "primary"}],
+        [{"text": "৩ ঘন্টা", "callback_data": f"sched_set_t:180:{channel_id}", "style": "primary"},
+         {"text": "৬ ঘন্টা", "callback_data": f"sched_set_t:360:{channel_id}", "style": "primary"}],
+        [{"text": "✏️ নিজের মতো টাইম লিখো", "callback_data": f"sched_custom_t:{channel_id}", "style": "success"}],
         [{"text": "🔙 ফিরে যাও", "callback_data": f"sched_ch:{channel_id}"}],
     ]
     send_message(
@@ -334,8 +339,8 @@ def show_schedule_time_picker(chat_id, channel_id: str) -> None:
 
 def queue_mode_keyboard(channel_id: str) -> dict:
     return inline_keyboard([
-        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}"}],
-        [{"text": "✅ পোস্ট যোগ শেষ (ড্যাশবোর্ড)", "callback_data": f"sched_done:{channel_id}"}],
+        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}", "style": "primary"}],
+        [{"text": "✅ পোস্ট যোগ শেষ (ড্যাশবোর্ড)", "callback_data": f"sched_done:{channel_id}", "style": "success"}],
     ])
 
 
@@ -402,7 +407,7 @@ def handle_callback(cq: dict) -> None:
             send_message(chat_id, "মুছে ফেলার মতো কোনো ক্যাটাগরি নেই।", reply_markup=build_main_menu())
             return
         rows = [
-            [{"text": f"🗑️ {c['name']}", "callback_data": f"del_cat:{c['id']}"}]
+            [{"text": f"🗑️ {c['name']}", "callback_data": f"del_cat:{c['id']}", "style": "danger"}]
             for c in categories
         ]
         rows.append([{"text": "🔙 ফিরে যাও", "callback_data": "manage_categories"}])
