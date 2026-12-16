@@ -214,6 +214,39 @@ def list_channels(category: str | None = None) -> list:
         conn.close()
 
 
+def get_channel(chat_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT chat_id, title, COALESCE(NULLIF(category, ''), %s) AS category
+                FROM channels
+                WHERE chat_id = %s
+                """,
+                (DEFAULT_CATEGORY, str(chat_id)),
+            )
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def update_channel_title(chat_id: str, title: str) -> None:
+    if not title:
+        return
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE channels SET title = %s WHERE chat_id = %s",
+                (title.strip(), str(chat_id)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def add_channel(chat_id: str, title: str = "", category: str = DEFAULT_CATEGORY) -> None:
     cat = (category or DEFAULT_CATEGORY).strip() or DEFAULT_CATEGORY
     conn = _connect()
@@ -224,10 +257,10 @@ def add_channel(chat_id: str, title: str = "", category: str = DEFAULT_CATEGORY)
                 INSERT INTO channels (chat_id, title, category)
                 VALUES (%s, %s, %s)
                 ON CONFLICT (chat_id) DO UPDATE SET
-                    title = EXCLUDED.title,
+                    title = COALESCE(NULLIF(EXCLUDED.title, ''), channels.title),
                     category = EXCLUDED.category
                 """,
-                (str(chat_id), title, cat),
+                (str(chat_id), (title or "").strip(), cat),
             )
         conn.commit()
     finally:

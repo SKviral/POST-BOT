@@ -48,6 +48,18 @@ def send_video(chat_id, file_id: str, caption: str, disable_notification: bool =
     return r.json()
 
 
+def get_chat_title(chat_id) -> str:
+    try:
+        r = requests.post(f"{TELEGRAM_API}/getChat", json={"chat_id": chat_id}, timeout=5)
+        data = r.json()
+        if data.get("ok"):
+            chat = data.get("result") or {}
+            return (chat.get("title") or chat.get("username") or "").strip()
+    except Exception as e:
+        print("TELEGRAM getChat FAILED:", e)
+    return ""
+
+
 def answer_callback_query(callback_query_id: str, text: str = None) -> None:
     payload = {"callback_query_id": callback_query_id}
     if text:
