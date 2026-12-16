@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS scheduled_posts (
 
 CREATE INDEX IF NOT EXISTS idx_scheduled_posts_channel_status
     ON scheduled_posts (channel_id, status, id);
+
+CREATE TABLE IF NOT EXISTS detected_channels (
+    chat_id TEXT PRIMARY KEY,
+    title TEXT,
+    detected_at TIMESTAMPTZ DEFAULT now()
+);
 """
 
 
@@ -233,6 +239,54 @@ def remove_channel(chat_id: str) -> None:
     try:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM channels WHERE chat_id = %s", (str(chat_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- auto-detected channels (when bot is made admin) ----------
+
+def save_detected_channel(chat_id: str, title: str = "") -> None:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO detected_channels (chat_id, title, detected_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    detected_at = now()
+                """,
+                (str(chat_id), title or ""),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_detected_channel(chat_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT chat_id, title FROM detected_channels WHERE chat_id = %s",
+                (str(chat_id),),
+            )
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_detected_channel(chat_id: str) -> None:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM detected_channels WHERE chat_id = %s",
+                (str(chat_id),),
+            )
         conn.commit()
     finally:
         conn.close()

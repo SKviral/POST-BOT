@@ -250,6 +250,56 @@ def show_add_channel_category_picker(chat_id) -> None:
     send_message(chat_id, "নতুন চ্যানেলটি কোন ক্যাটাগরিতে যোগ করতে চাও?", reply_markup=inline_keyboard(rows))
 
 
+def show_auto_save_category_picker(chat_id, ch_id: str) -> None:
+    detected = db.get_detected_channel(ch_id)
+    title = detected.get("title") if detected else ""
+    label = f"{title} ({ch_id})" if title else ch_id
+
+    categories = db.list_categories()
+    rows = []
+    for cat in categories:
+        rows.append([{"text": f"📁 {cat['name']}", "callback_data": f"auto_cat:{cat['id']}:{ch_id}", "style": "primary"}])
+    rows.append([{"text": f"📁 {db.DEFAULT_CATEGORY} (ক্যাটাগরি ছাড়া)", "callback_data": f"auto_cat:0:{ch_id}"}])
+    rows.append([{"text": "❌ বাতিল", "callback_data": f"auto_ignore_ch:{ch_id}", "style": "danger"}])
+
+    send_message(
+        chat_id,
+        f"চ্যানেলটি ({label}) কোন ক্যাটাগরিতে সেভ করতে চাও?",
+        reply_markup=inline_keyboard(rows),
+    )
+
+
+def handle_my_chat_member(mcm: dict) -> None:
+    """Auto-notify admin when the bot is promoted to admin in a channel."""
+    if not ADMIN_ID:
+        return
+    chat = mcm.get("chat") or {}
+    if chat.get("type") != "channel":
+        return
+
+    old_status = (mcm.get("old_chat_member") or {}).get("status")
+    new_status = (mcm.get("new_chat_member") or {}).get("status")
+    if new_status != "administrator" or old_status == "administrator":
+        return
+
+    ch_id = str(chat["id"])
+    title = chat.get("title") or ""
+    db.save_detected_channel(ch_id, title)
+
+    kb = inline_keyboard([
+        [{"text": "✅ সেভ করো", "callback_data": f"auto_save_ch:{ch_id}", "style": "success"},
+         {"text": "❌ বাদ দাও", "callback_data": f"auto_ignore_ch:{ch_id}", "style": "danger"}],
+    ])
+    send_message(
+        ADMIN_ID,
+        f"📢 আমাকে নতুন একটি চ্যানেলে Admin করা হয়েছে!\n\n"
+        f"📌 নাম: {title or '(নাম নেই)'}\n"
+        f"🆔 ID: {ch_id}\n\n"
+        "আপনি কি এই চ্যানেলটি বটে সেভ করতে চান?",
+        reply_markup=kb,
+    )
+
+
 def show_schedule_menu(chat_id) -> None:
     channels = db.list_channels()
     if not channels:
@@ -425,6 +475,40 @@ def handle_callback(cq: dict) -> None:
         else:
             send_message(chat_id, "ক্যাটাগরি পাওয়া যায়নি।")
         show_categories_menu(chat_id)
+
+    # ---------- auto-detected channel save callbacks ----------
+    elif data.startswith("auto_save_ch:"):
+        ch_id = data.split(":", 1)[1]
+        show_auto_save_category_picker(chat_id, ch_id)
+
+    elif data.startswith("auto_cat:"):
+        _, raw_cat_id, ch_id = data.split(":", 2)
+        if raw_cat_id == "0":
+            cat_name = db.DEFAULT_CATEGORY
+        else:
+            cat = db.get_category_by_id(int(raw_cat_id))
+            if not cat:
+                send_message(chat_id, "ক্যাটাগরি পাওয়া যায়নি।", reply_markup=build_main_menu())
+                return
+            cat_name = cat["name"]
+
+        detected = db.get_detected_channel(ch_id)
+        title = detected.get("title", "") if detected else ""
+        db.add_channel(ch_id, title=title, category=cat_name)
+        db.delete_detected_channel(ch_id)
+        send_message(
+            chat_id,
+            f"চ্যানেল সেভ হয়েছে ✅\n"
+            f"📌 নাম: {title or '(নাম নেই)'}\n"
+            f"🆔 ID: {ch_id}\n"
+            f"📁 ক্যাটাগরি: {cat_name}",
+            reply_markup=build_main_menu(),
+        )
+
+    elif data.startswith("auto_ignore_ch:"):
+        ch_id = data.split(":", 1)[1]
+        db.delete_detected_channel(ch_id)
+        send_message(chat_id, "ঠিক আছে, চ্যানেলটি সেভ করা হয়নি।")
 
     # ---------- schedule callbacks ----------
     elif data == "schedule_menu":
@@ -685,6 +769,10 @@ def handle_media(chat_id, file_id: str, media_type: str, pending: dict, mode: st
 
 
 def handle_update(update: dict) -> None:
+    if "my_chat_member" in update:
+        handle_my_chat_member(update["my_chat_member"])
+        return
+
     if "callback_query" in update:
         handle_callback(update["callback_query"])
         return
