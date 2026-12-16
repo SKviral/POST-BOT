@@ -1,0 +1,13 @@
+name: Schedule Post Cron
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  trigger-cron:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Vercel Scheduled Post Endpoint
+        run: curl -fsSL https://post-bot-gray.vercel.app/api/cron

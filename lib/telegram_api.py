@@ -2,11 +2,12 @@ import requests
 from lib.config import TELEGRAM_API, BOT_TOKEN
 
 
-def send_message(chat_id, text: str, reply_markup: dict = None) -> None:
+def send_message(chat_id, text: str, reply_markup: dict = None, disable_notification: bool = False) -> dict:
     payload = {
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": False,
+        "disable_notification": disable_notification,
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
@@ -14,6 +15,7 @@ def send_message(chat_id, text: str, reply_markup: dict = None) -> None:
     result = r.json()
     if not result.get("ok"):
         print("TELEGRAM sendMessage FAILED:", result, "| token_len:", len(BOT_TOKEN))
+    return result
 
 
 def send_photo(chat_id, file_id: str, caption: str, disable_notification: bool = False) -> dict:

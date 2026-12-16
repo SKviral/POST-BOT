@@ -5,7 +5,7 @@ from lib.config import DATABASE_URL
 DEFAULT_CATEGORY = "সাধারণ"
 
 _schema_initialized = False
-_PENDING_COLUMNS = {"link", "file_id", "media_type", "state", "selected_category"}
+_PENDING_COLUMNS = {"link", "file_id", "media_type", "state", "selected_category", "schedule_channel_id"}
 
 _SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS settings (
@@ -35,10 +35,34 @@ CREATE TABLE IF NOT EXISTS pending (
     media_type TEXT,
     state TEXT,
     selected_category TEXT,
+    schedule_channel_id TEXT,
     updated_at TIMESTAMPTZ DEFAULT now()
 );
 
 ALTER TABLE pending ADD COLUMN IF NOT EXISTS selected_category TEXT;
+ALTER TABLE pending ADD COLUMN IF NOT EXISTS schedule_channel_id TEXT;
+
+CREATE TABLE IF NOT EXISTS channel_schedules (
+    channel_id TEXT PRIMARY KEY,
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    last_posted_at TIMESTAMPTZ,
+    next_run_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_posts (
+    id SERIAL PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    file_id TEXT,
+    media_type TEXT,
+    link TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ DEFAULT now(),
+    posted_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_posts_channel_status
+    ON scheduled_posts (channel_id, status, id);
 """
 
 
@@ -209,6 +233,229 @@ def remove_channel(chat_id: str) -> None:
     try:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM channels WHERE chat_id = %s", (str(chat_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- scheduled posts & channel schedules ----------
+
+def get_channel_schedule(channel_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM channel_schedules WHERE channel_id = %s",
+                (str(channel_id),),
+            )
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_channel_schedules() -> dict:
+    """Return {channel_id: schedule_dict}."""
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM channel_schedules")
+            return {row["channel_id"]: dict(row) for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def set_channel_schedule_interval(channel_id: str, interval_minutes: int, activate: bool = True) -> None:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO channel_schedules (channel_id, interval_minutes, is_active, next_run_at)
+                VALUES (%s, %s, %s, now() + (%s * interval '1 minute'))
+                ON CONFLICT (channel_id) DO UPDATE SET
+                    interval_minutes = EXCLUDED.interval_minutes,
+                    is_active = EXCLUDED.is_active,
+                    next_run_at = now() + (%s * interval '1 minute')
+                """,
+                (str(channel_id), int(interval_minutes), activate, int(interval_minutes), int(interval_minutes)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def toggle_channel_schedule(channel_id: str) -> bool:
+    """Toggle is_active for a channel schedule; creates default 60m schedule if missing. Returns new is_active."""
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT is_active, interval_minutes FROM channel_schedules WHERE channel_id = %s",
+                (str(channel_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.execute(
+                    """
+                    INSERT INTO channel_schedules (channel_id, interval_minutes, is_active, next_run_at)
+                    VALUES (%s, 60, TRUE, now() + interval '60 minutes')
+                    """,
+                    (str(channel_id),),
+                )
+                new_state = True
+            else:
+                new_state = not row[0]
+                interval_mins = row[1]
+                if new_state:
+                    cur.execute(
+                        """
+                        UPDATE channel_schedules
+                        SET is_active = TRUE,
+                            next_run_at = COALESCE(
+                                CASE WHEN next_run_at IS NOT NULL AND next_run_at > now() THEN next_run_at END,
+                                now() + (%s * interval '1 minute')
+                            )
+                        WHERE channel_id = %s
+                        """,
+                        (interval_mins, str(channel_id)),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE channel_schedules SET is_active = FALSE WHERE channel_id = %s",
+                        (str(channel_id),),
+                    )
+        conn.commit()
+        return new_state
+    finally:
+        conn.close()
+
+
+def add_scheduled_post(channel_id: str, file_id: str | None, media_type: str, link: str) -> int:
+    """Add a post to the channel's queue and return the new pending count for that channel."""
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO scheduled_posts (channel_id, file_id, media_type, link, status)
+                VALUES (%s, %s, %s, %s, 'pending')
+                """,
+                (str(channel_id), file_id, media_type, link),
+            )
+            cur.execute(
+                "SELECT COUNT(*) FROM scheduled_posts WHERE channel_id = %s AND status = 'pending'",
+                (str(channel_id),),
+            )
+            count = cur.fetchone()[0]
+        conn.commit()
+        return count
+    finally:
+        conn.close()
+
+
+def count_pending_scheduled_posts(channel_id: str | None = None) -> dict | int:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            if channel_id is not None:
+                cur.execute(
+                    "SELECT COUNT(*) FROM scheduled_posts WHERE channel_id = %s AND status = 'pending'",
+                    (str(channel_id),),
+                )
+                return cur.fetchone()[0]
+            cur.execute(
+                """
+                SELECT channel_id, COUNT(*)
+                FROM scheduled_posts
+                WHERE status = 'pending'
+                GROUP BY channel_id
+                """
+            )
+            return {row[0]: row[1] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def clear_scheduled_posts(channel_id: str) -> int:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM scheduled_posts WHERE channel_id = %s AND status = 'pending'",
+                (str(channel_id),),
+            )
+            deleted = cur.rowcount
+        conn.commit()
+        return deleted
+    finally:
+        conn.close()
+
+
+def get_due_schedules() -> list:
+    """Return active channel schedules whose next_run_at has arrived and have at least 1 pending post."""
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT cs.*
+                FROM channel_schedules cs
+                WHERE cs.is_active = TRUE
+                  AND (cs.next_run_at IS NULL OR cs.next_run_at <= now())
+                  AND EXISTS (
+                      SELECT 1 FROM scheduled_posts sp
+                      WHERE sp.channel_id = cs.channel_id AND sp.status = 'pending'
+                  )
+                """
+            )
+            return [dict(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_next_scheduled_post(channel_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT * FROM scheduled_posts
+                WHERE channel_id = %s AND status = 'pending'
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (str(channel_id),),
+            )
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def mark_scheduled_post_done(post_id: int, channel_id: str, ok: bool) -> None:
+    """Mark a queued post sent/failed and advance the channel schedule's next_run_at."""
+    status = "sent" if ok else "failed"
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE scheduled_posts
+                SET status = %s, posted_at = now()
+                WHERE id = %s
+                """,
+                (status, int(post_id)),
+            )
+            cur.execute(
+                """
+                UPDATE channel_schedules
+                SET last_posted_at = now(),
+                    next_run_at = now() + (interval_minutes * interval '1 minute')
+                WHERE channel_id = %s
+                """,
+                (str(channel_id),),
+            )
         conn.commit()
     finally:
         conn.close()

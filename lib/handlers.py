@@ -1,9 +1,12 @@
+import re
 from lib.config import ADMIN_ID
 from lib import db
 from lib.telegram_api import (
     send_message, send_photo, send_animation, send_video,
     answer_callback_query, inline_keyboard,
 )
+
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
 def get_order_mode() -> str:
@@ -22,6 +25,30 @@ def silent_label(enabled: bool) -> str:
     return "চালু 🔕" if enabled else "বন্ধ 🔔"
 
 
+def format_interval(minutes: int) -> str:
+    if minutes < 60:
+        return f"{minutes} মিনিট"
+    hours, rem = divmod(minutes, 60)
+    if rem == 0:
+        return f"{hours} ঘন্টা"
+    return f"{hours} ঘন্টা {rem} মিনিট"
+
+
+def parse_interval_minutes(raw: str) -> int | None:
+    """Parse user input like '60', '30m', '2h', '1.5h', '২ ঘন্টা', '৪৫ মিনিট' into integer minutes."""
+    s = raw.strip().lower().translate(_BN_DIGITS)
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|ঘন্টা|ঘণ্টা|m|min|mins|minute|minutes|মিনিট)?$", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2) or "m"
+    if unit in ("h", "hr", "hrs", "hour", "hours", "ঘন্টা", "ঘণ্টা"):
+        mins = int(round(val * 60))
+    else:
+        mins = int(round(val))
+    return mins if mins >= 1 else None
+
+
 def build_main_menu() -> dict:
     mode = get_order_mode()
     silent = is_silent_mode()
@@ -30,6 +57,7 @@ def build_main_menu() -> dict:
          {"text": "➖ চ্যানেল বাদ", "callback_data": "remove_channel"}],
         [{"text": "📋 চ্যানেল লিস্ট", "callback_data": "list_channels"},
          {"text": "📁 ক্যাটাগরি", "callback_data": "manage_categories"}],
+        [{"text": "⏰ শিডিউল পোস্ট", "callback_data": "schedule_menu"}],
         [{"text": "✏️ হেডার সেট", "callback_data": "set_header"},
          {"text": "✏️ ফুটার সেট", "callback_data": "set_footer"}],
         [{"text": "👁 হেডার/ফুটার দেখাও", "callback_data": "view_hf"}],
@@ -57,8 +85,8 @@ def help_text() -> str:
         f"সাইলেন্ট মোড: {silent_label(silent)}\n\n"
         "ব্যবহার:\n" + steps + "\n"
         "   - ক্যাটাগরি যোগ করা থাকলে পোস্ট করার আগে ক্যাটাগরি সিলেক্ট করতে পারবে\n"
-        "   - ক্যাটাগরি না থাকলে ছবি/GIF সাথে সাথে পোস্ট হবে, ভিডিওতে কনফার্ম চাইবে\n\n"
-        "মেনু থেকে অর্ডার, সাইলেন্ট মোড, ক্যাটাগরি, চ্যানেল, হেডার ও ফুটার ম্যানেজ করতে পারো।"
+        "   - '⏰ শিডিউল পোস্ট' থেকে নির্দিষ্ট চ্যানেলে অনেকগুলো পোস্ট কিউ করে টাইম পরপর অটো পোস্ট করতে পারবে\n\n"
+        "মেনু থেকে অর্ডার, সাইলেন্ট মোড, ক্যাটাগরি, শিডিউল, চ্যানেল, হেডার ও ফুটার ম্যানেজ করতে পারো।"
     )
 
 
@@ -69,8 +97,16 @@ def build_caption(link: str) -> str:
     return "\n\n".join(parts)
 
 
+def send_single_post(channel_id: str, file_id: str | None, link: str, media_type: str) -> dict:
+    caption = build_caption(link or "")
+    silent = is_silent_mode()
+    if media_type == "text" or not file_id:
+        return send_message(channel_id, caption, disable_notification=silent)
+    sender = {"photo": send_photo, "animation": send_animation, "video": send_video}[media_type]
+    return sender(channel_id, file_id, caption, disable_notification=silent)
+
+
 def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, category: str | None = None) -> None:
-    caption = build_caption(link)
     channels = db.list_channels(category=category)
     if not channels:
         if category:
@@ -80,11 +116,9 @@ def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, ca
         return
 
     silent = is_silent_mode()
-    sender = {"photo": send_photo, "animation": send_animation, "video": send_video}[media_type]
-
     sent, failed = 0, []
     for ch in channels:
-        result = sender(ch["chat_id"], file_id, caption, disable_notification=silent)
+        result = send_single_post(ch["chat_id"], file_id, link, media_type)
         if result.get("ok"):
             sent += 1
         else:
@@ -96,6 +130,22 @@ def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, ca
     if failed:
         summary += f"\nব্যর্থ: {', '.join(failed)}"
     send_message(admin_chat_id, summary)
+
+
+def process_due_schedules() -> dict:
+    """Called by /api/cron to publish 1 queued post for each channel whose interval has elapsed."""
+    due = db.get_due_schedules()
+    processed = []
+    for sched in due:
+        ch_id = sched["channel_id"]
+        post = db.get_next_scheduled_post(ch_id)
+        if not post:
+            continue
+        result = send_single_post(ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo")
+        ok = bool(result.get("ok"))
+        db.mark_scheduled_post_done(post["id"], ch_id, ok=ok)
+        processed.append({"channel_id": ch_id, "post_id": post["id"], "ok": ok})
+    return {"ok": True, "count": len(processed), "processed": processed}
 
 
 def build_post_category_keyboard() -> dict:
@@ -199,6 +249,96 @@ def show_add_channel_category_picker(chat_id) -> None:
     send_message(chat_id, "নতুন চ্যানেলটি কোন ক্যাটাগরিতে যোগ করতে চাও?", reply_markup=inline_keyboard(rows))
 
 
+def show_schedule_menu(chat_id) -> None:
+    channels = db.list_channels()
+    if not channels:
+        send_message(chat_id, "কোনো চ্যানেল যোগ করা নেই। আগে মেনু থেকে চ্যানেল যোগ করো।", reply_markup=build_main_menu())
+        return
+
+    schedules = db.list_channel_schedules()
+    counts = db.count_pending_scheduled_posts()
+    rows = []
+    for ch in channels:
+        cid = ch["chat_id"]
+        cnt = counts.get(cid, 0)
+        sched = schedules.get(cid)
+        if sched:
+            status_icon = "▶️" if sched["is_active"] else "⏸️"
+            info = f"{cnt}টি | {format_interval(sched['interval_minutes'])} {status_icon}"
+        else:
+            info = f"{cnt}টি | টাইম সেট নেই"
+        label = f"📢 {cid} ({info})"
+        rows.append([{"text": label, "callback_data": f"sched_ch:{cid}"}])
+
+    rows.append([{"text": "🔙 মেইন মেনু", "callback_data": "main_menu"}])
+    send_message(
+        chat_id,
+        "⏰ শিডিউল পোস্ট — যে চ্যানেলে শিডিউল পোস্ট করতে চাও তা সিলেক্ট করো:",
+        reply_markup=inline_keyboard(rows),
+    )
+
+
+def show_channel_schedule_dashboard(chat_id, channel_id: str) -> None:
+    sched = db.get_channel_schedule(channel_id)
+    pending_cnt = db.count_pending_scheduled_posts(channel_id)
+
+    if sched:
+        interval_txt = format_interval(sched["interval_minutes"])
+        status_txt = "চালু ✅" if sched["is_active"] else "বিরতি ⏸️"
+        toggle_btn_text = "⏸️ বিরতি দাও" if sched["is_active"] else "▶️ চালু করো"
+    else:
+        interval_txt = "সেট করা হয়নি"
+        status_txt = "বন্ধ ⏸️"
+        toggle_btn_text = "▶️ চালু করো (ডিফল্ট ১ ঘন্টা)"
+
+    text = (
+        f"⏰ শিডিউল ড্যাশবোর্ড\n\n"
+        f"📢 চ্যানেল: {channel_id}\n"
+        f"📥 কিউতে থাকা পোস্ট: {pending_cnt} টি\n"
+        f"⏱️ ইন্টারভাল টাইম: {interval_txt}\n"
+        f"📌 স্ট্যাটাস: {status_txt}\n\n"
+        "তুমি আগে পোস্ট যোগ করে পরে টাইম সেট করতে পারো, অথবা আগে টাইম সেট করে পরে পোস্ট যোগ করতে পারো।"
+    )
+    rows = [
+        [{"text": "📥 পোস্ট যোগ করো (কিউ মোড)", "callback_data": f"sched_add:{channel_id}"}],
+        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}"}],
+        [{"text": toggle_btn_text, "callback_data": f"sched_toggle:{channel_id}"}],
+    ]
+    if pending_cnt > 0:
+        rows.append([{"text": "🚀 এখনই ১টা পোস্ট করো", "callback_data": f"sched_post_now:{channel_id}"}])
+        rows.append([{"text": "🗑️ কিউ খালি করো", "callback_data": f"sched_clear:{channel_id}"}])
+    rows.append([
+        {"text": "🔙 চ্যানেল লিস্ট", "callback_data": "schedule_menu"},
+        {"text": "🏠 মেইন মেনু", "callback_data": "main_menu"},
+    ])
+    send_message(chat_id, text, reply_markup=inline_keyboard(rows))
+
+
+def show_schedule_time_picker(chat_id, channel_id: str) -> None:
+    rows = [
+        [{"text": "১৫ মিনিট", "callback_data": f"sched_set_t:15:{channel_id}"},
+         {"text": "৩০ মিনিট", "callback_data": f"sched_set_t:30:{channel_id}"}],
+        [{"text": "১ ঘন্টা", "callback_data": f"sched_set_t:60:{channel_id}"},
+         {"text": "২ ঘন্টা", "callback_data": f"sched_set_t:120:{channel_id}"}],
+        [{"text": "৩ ঘন্টা", "callback_data": f"sched_set_t:180:{channel_id}"},
+         {"text": "৬ ঘন্টা", "callback_data": f"sched_set_t:360:{channel_id}"}],
+        [{"text": "✏️ নিজের মতো টাইম লিখো", "callback_data": f"sched_custom_t:{channel_id}"}],
+        [{"text": "🔙 ফিরে যাও", "callback_data": f"sched_ch:{channel_id}"}],
+    ]
+    send_message(
+        chat_id,
+        f"⏱️ চ্যানেল {channel_id}-এ কত সময় পরপর অটোমেটিক পোস্ট যাবে তা সিলেক্ট করো:",
+        reply_markup=inline_keyboard(rows),
+    )
+
+
+def queue_mode_keyboard(channel_id: str) -> dict:
+    return inline_keyboard([
+        [{"text": "⏱️ টাইম সেট করো", "callback_data": f"sched_time:{channel_id}"}],
+        [{"text": "✅ পোস্ট যোগ শেষ (ড্যাশবোর্ড)", "callback_data": f"sched_done:{channel_id}"}],
+    ])
+
+
 def show_header_footer(chat_id) -> None:
     header = db.get_setting("header", "(খালি)")
     footer = db.get_setting("footer", "(খালি)")
@@ -218,7 +358,7 @@ def handle_callback(cq: dict) -> None:
     answer_callback_query(cq_id)  # stop the button's loading spinner
 
     if data == "main_menu":
-        db.set_pending(chat_id, state=None, selected_category=None)
+        db.set_pending(chat_id, state=None, selected_category=None, schedule_channel_id=None)
         send_message(chat_id, help_text(), reply_markup=build_main_menu())
 
     elif data == "add_channel":
@@ -281,6 +421,87 @@ def handle_callback(cq: dict) -> None:
             send_message(chat_id, "ক্যাটাগরি পাওয়া যায়নি।")
         show_categories_menu(chat_id)
 
+    # ---------- schedule callbacks ----------
+    elif data == "schedule_menu":
+        db.set_pending(chat_id, state=None, schedule_channel_id=None)
+        show_schedule_menu(chat_id)
+
+    elif data.startswith("sched_ch:"):
+        ch_id = data.split(":", 1)[1]
+        db.set_pending(chat_id, state=None, schedule_channel_id=None)
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    elif data.startswith("sched_done:"):
+        ch_id = data.split(":", 1)[1]
+        db.set_pending(chat_id, state=None, schedule_channel_id=None, link=None, file_id=None, media_type=None)
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    elif data.startswith("sched_add:"):
+        ch_id = data.split(":", 1)[1]
+        db.set_pending(chat_id, state="schedule_queue", schedule_channel_id=ch_id, link=None, file_id=None, media_type=None)
+        send_message(
+            chat_id,
+            f"📥 শিডিউল কিউ মোড চালু হয়েছে!\nচ্যানেল: {ch_id}\n\n"
+            "এখন একটার পর একটা যত খুশি পোস্ট পাঠাও (১০০-১৫০টাও পাঠাতে পারো):\n"
+            "• ছবি/GIF/ভিডিও-এর সাথে ক্যাপশনে লিংক দিলে সাথে সাথে কিউতে সেভ হবে\n"
+            "• অথবা লিংক ও মিডিয়া আলাদা করে পাঠালেও কিউতে সেভ হবে\n\n"
+            "পোস্ট পাঠানো শেষ হলে নিচের বাটনে ক্লিক করো:",
+            reply_markup=queue_mode_keyboard(ch_id),
+        )
+
+    elif data.startswith("sched_time:"):
+        ch_id = data.split(":", 1)[1]
+        db.set_pending(chat_id, state=None, schedule_channel_id=None)
+        show_schedule_time_picker(chat_id, ch_id)
+
+    elif data.startswith("sched_set_t:"):
+        _, mins_str, ch_id = data.split(":", 2)
+        mins = int(mins_str)
+        db.set_channel_schedule_interval(ch_id, mins, activate=True)
+        send_message(
+            chat_id,
+            f"⏱️ টাইম সেট হয়েছে ✅\nচ্যানেল: {ch_id}\nএখন থেকে প্রতি {format_interval(mins)} পরপর ১টি করে পোস্ট অটোমেটিক যাবে।",
+        )
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    elif data.startswith("sched_custom_t:"):
+        ch_id = data.split(":", 1)[1]
+        db.set_pending(chat_id, state="awaiting_schedule_time", schedule_channel_id=ch_id)
+        send_message(
+            chat_id,
+            f"⏱️ চ্যানেল {channel_id_label(ch_id)}-এর জন্য ইন্টারভাল টাইম লিখো:\n"
+            "উদাহরণ: `45m` (৪৫ মিনিট), `1h` (১ ঘন্টা), `2h` (২ ঘন্টা), অথবা শুধু মিনিট সংখ্যা যেমন `90`।",
+        )
+
+    elif data.startswith("sched_toggle:"):
+        ch_id = data.split(":", 1)[1]
+        new_active = db.toggle_channel_schedule(ch_id)
+        msg = "▶️ শিডিউল চালু করা হয়েছে ✅" if new_active else "⏸️ শিডিউল বিরতিতে রাখা হয়েছে।"
+        send_message(chat_id, msg)
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    elif data.startswith("sched_post_now:"):
+        ch_id = data.split(":", 1)[1]
+        post = db.get_next_scheduled_post(ch_id)
+        if not post:
+            send_message(chat_id, "এই চ্যানেলের কিউতে কোনো পোস্ট নেই।")
+        else:
+            result = send_single_post(ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo")
+            ok = bool(result.get("ok"))
+            db.mark_scheduled_post_done(post["id"], ch_id, ok=ok)
+            if ok:
+                send_message(chat_id, f"🚀 ১টি শিডিউল পোস্ট এখনই চ্যানেলে ({ch_id}) পাঠানো হয়েছে ✅")
+            else:
+                send_message(chat_id, f"❌ পোস্ট পাঠাতে ব্যর্থ হয়েছে ({ch_id})।")
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    elif data.startswith("sched_clear:"):
+        ch_id = data.split(":", 1)[1]
+        deleted = db.clear_scheduled_posts(ch_id)
+        send_message(chat_id, f"🗑️ চ্যানেল {ch_id}-এর {deleted}টি কিউ পোস্ট মুছে ফেলা হয়েছে।")
+        show_channel_schedule_dashboard(chat_id, ch_id)
+
+    # ---------- other settings ----------
     elif data == "set_header":
         db.set_pending(chat_id, state="awaiting_header")
         send_message(chat_id, "নতুন হেডার টেক্সট পাঠাও।")
@@ -347,6 +568,88 @@ def handle_callback(cq: dict) -> None:
         send_message(chat_id, "বাতিল করা হয়েছে।")
 
 
+def channel_id_label(ch_id: str) -> str:
+    return str(ch_id)
+
+
+def handle_schedule_queue_message(chat_id, message: dict, pending: dict, mode: str) -> None:
+    ch_id = pending.get("schedule_channel_id")
+    if not ch_id:
+        db.set_pending(chat_id, state=None)
+        send_message(chat_id, "চ্যানেল সিলেক্ট করা নেই। আবার শিডিউল পোস্ট থেকে চ্যানেল সিলেক্ট করো।",
+                     reply_markup=build_main_menu())
+        return
+
+    text = (message.get("text") or "").strip()
+    caption = (message.get("caption") or "").strip()
+    photo = message.get("photo")
+    animation = message.get("animation")
+    video = message.get("video")
+
+    file_id, media_type = None, None
+    if photo:
+        file_id, media_type = photo[-1]["file_id"], "photo"
+    elif animation:
+        file_id, media_type = animation["file_id"], "animation"
+    elif video:
+        file_id, media_type = video["file_id"], "video"
+
+    # Case 1: Media with caption -> queue immediately in 1 step (great for 100-150 bulk posts!)
+    if file_id and caption:
+        cnt = db.add_scheduled_post(ch_id, file_id, media_type, caption)
+        db.set_pending(chat_id, link=None, file_id=None, media_type=None)
+        send_message(
+            chat_id,
+            f"✅ কিউতে সেভ হয়েছে (মোট: {cnt}টি) | চ্যানেল: {ch_id}",
+            reply_markup=queue_mode_keyboard(ch_id),
+        )
+        return
+
+    # Case 2: Media without caption
+    if file_id:
+        if mode == "link_first":
+            link = pending.get("link")
+            if not link:
+                send_message(
+                    chat_id,
+                    "আগে লিংক পাঠাও (অথবা মিডিয়ার ক্যাপশনে লিংক দিয়ে পাঠাও)।",
+                    reply_markup=queue_mode_keyboard(ch_id),
+                )
+                return
+            cnt = db.add_scheduled_post(ch_id, file_id, media_type, link)
+            db.set_pending(chat_id, link=None, file_id=None, media_type=None)
+            send_message(
+                chat_id,
+                f"✅ কিউতে সেভ হয়েছে (মোট: {cnt}টি) | চ্যানেল: {ch_id}",
+                reply_markup=queue_mode_keyboard(ch_id),
+            )
+        else:  # media_first
+            db.set_pending(chat_id, file_id=file_id, media_type=media_type, link=None)
+            send_message(chat_id, "মিডিয়া সেভ হয়েছে। এখন লিংক পাঠাও।", reply_markup=queue_mode_keyboard(ch_id))
+        return
+
+    # Case 3: Text message
+    if text:
+        if mode == "link_first":
+            db.set_pending(chat_id, link=text, file_id=None, media_type=None)
+            send_message(chat_id, "লিংক সেভ হয়েছে। এখন ছবি, GIF অথবা ভিডিও পাঠাও।",
+                         reply_markup=queue_mode_keyboard(ch_id))
+        else:  # media_first
+            saved_fid = pending.get("file_id")
+            saved_mtype = pending.get("media_type")
+            if not saved_fid:
+                send_message(chat_id, "আগে ছবি, GIF অথবা ভিডিও পাঠাও, তারপর লিংক দাও।",
+                             reply_markup=queue_mode_keyboard(ch_id))
+                return
+            cnt = db.add_scheduled_post(ch_id, saved_fid, saved_mtype, text)
+            db.set_pending(chat_id, link=None, file_id=None, media_type=None)
+            send_message(
+                chat_id,
+                f"✅ কিউতে সেভ হয়েছে (মোট: {cnt}টি) | চ্যানেল: {ch_id}",
+                reply_markup=queue_mode_keyboard(ch_id),
+            )
+
+
 def handle_link_first_text(chat_id, text: str) -> None:
     db.set_pending(chat_id, link=text.strip(), file_id=None, media_type=None, state=None)
     send_message(chat_id, "লিংক সেভ হয়েছে। এখন ছবি, GIF অথবা ভিডিও পাঠাও।")
@@ -394,6 +697,7 @@ def handle_update(update: dict) -> None:
     text = message.get("text", "")
 
     if text.startswith("/start"):
+        db.set_pending(chat_id, state=None, selected_category=None, schedule_channel_id=None)
         send_message(chat_id, help_text(), reply_markup=build_main_menu())
         return
 
@@ -426,6 +730,21 @@ def handle_update(update: dict) -> None:
         send_message(chat_id, f"চ্যানেল বাদ দেওয়া হয়েছে: {text.strip()}", reply_markup=build_main_menu())
         return
 
+    if state == "awaiting_schedule_time" and text:
+        ch_id = pending.get("schedule_channel_id") if pending else None
+        mins = parse_interval_minutes(text)
+        if not mins or not ch_id:
+            send_message(chat_id, "সঠিক টাইম লিখো (যেমন: 30m, 1h, 2h বা 90)।")
+            return
+        db.set_channel_schedule_interval(ch_id, mins, activate=True)
+        db.set_pending(chat_id, state=None, schedule_channel_id=None)
+        send_message(
+            chat_id,
+            f"⏱️ টাইম সেট হয়েছে ✅\nচ্যানেল: {ch_id}\nএখন থেকে প্রতি {format_interval(mins)} পরপর ১টি করে পোস্ট অটোমেটিক যাবে।",
+        )
+        show_channel_schedule_dashboard(chat_id, ch_id)
+        return
+
     if state == "awaiting_header" and text:
         db.set_setting("header", text.strip())
         db.set_pending(chat_id, state=None)
@@ -439,6 +758,11 @@ def handle_update(update: dict) -> None:
         return
 
     mode = get_order_mode()
+
+    # ---------- bulk schedule queue mode ----------
+    if state == "schedule_queue":
+        handle_schedule_queue_message(chat_id, message, pending or {}, mode)
+        return
 
     # ---------- link / media, in whichever order the current mode expects ----------
     if text:
