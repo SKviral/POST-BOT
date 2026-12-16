@@ -7,7 +7,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import traceback
 from flask import Flask, request, jsonify
 from lib.handlers import handle_update
-from lib.config import BOT_TOKEN, ADMIN_ID, SUPABASE_URL
+from lib.config import BOT_TOKEN, ADMIN_ID, DATABASE_URL
 
 app = Flask(__name__)
 
@@ -17,7 +17,7 @@ def webhook():
     update = request.get_json(force=True, silent=True) or {}
     print("CONFIG CHECK -> BOT_TOKEN len:", len(BOT_TOKEN),
           "| ADMIN_ID:", ADMIN_ID,
-          "| SUPABASE_URL set:", bool(SUPABASE_URL))
+          "| DATABASE_URL set:", bool(DATABASE_URL))
     print("INCOMING UPDATE:", update)
     try:
         handle_update(update)
