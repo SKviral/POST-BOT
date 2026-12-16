@@ -16,29 +16,32 @@ def send_message(chat_id, text: str, reply_markup: dict = None) -> None:
         print("TELEGRAM sendMessage FAILED:", result, "| token_len:", len(BOT_TOKEN))
 
 
-def send_photo(chat_id, file_id: str, caption: str) -> dict:
+def send_photo(chat_id, file_id: str, caption: str, disable_notification: bool = False) -> dict:
     r = requests.post(f"{TELEGRAM_API}/sendPhoto", json={
         "chat_id": chat_id,
         "photo": file_id,
         "caption": caption,
+        "disable_notification": disable_notification,
     })
     return r.json()
 
 
-def send_animation(chat_id, file_id: str, caption: str) -> dict:
+def send_animation(chat_id, file_id: str, caption: str, disable_notification: bool = False) -> dict:
     r = requests.post(f"{TELEGRAM_API}/sendAnimation", json={
         "chat_id": chat_id,
         "animation": file_id,
         "caption": caption,
+        "disable_notification": disable_notification,
     })
     return r.json()
 
 
-def send_video(chat_id, file_id: str, caption: str) -> dict:
+def send_video(chat_id, file_id: str, caption: str, disable_notification: bool = False) -> dict:
     r = requests.post(f"{TELEGRAM_API}/sendVideo", json={
         "chat_id": chat_id,
         "video": file_id,
         "caption": caption,
+        "disable_notification": disable_notification,
     })
     return r.json()
 

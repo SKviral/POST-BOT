@@ -2,20 +2,31 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from lib.config import DATABASE_URL
 
-_schema_initialized = False
-_PENDING_COLUMNS = {"link", "file_id", "media_type", "state"}
+DEFAULT_CATEGORY = "সাধারণ"
 
-_SCHEMA_SQL = """
+_schema_initialized = False
+_PENDING_COLUMNS = {"link", "file_id", "media_type", "state", "selected_category"}
+
+_SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS categories (
+    id SERIAL PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS channels (
     chat_id TEXT PRIMARY KEY,
     title TEXT,
+    category TEXT DEFAULT '{DEFAULT_CATEGORY}',
     added_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS category TEXT DEFAULT '{DEFAULT_CATEGORY}';
 
 CREATE TABLE IF NOT EXISTS pending (
     chat_id TEXT PRIMARY KEY,
@@ -23,8 +34,11 @@ CREATE TABLE IF NOT EXISTS pending (
     file_id TEXT,
     media_type TEXT,
     state TEXT,
+    selected_category TEXT,
     updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE pending ADD COLUMN IF NOT EXISTS selected_category TEXT;
 """
 
 
@@ -49,7 +63,7 @@ def _ensure_schema(conn) -> None:
     _schema_initialized = True
 
 
-# ---------- settings (header / footer) ----------
+# ---------- settings (header / footer / order_mode / silent_mode) ----------
 
 def get_setting(key: str, default: str = "") -> str:
     conn = _connect()
@@ -79,29 +93,111 @@ def set_setting(key: str, value: str) -> None:
         conn.close()
 
 
-# ---------- channels ----------
+# ---------- categories ----------
 
-def list_channels() -> list:
+def list_categories() -> list:
     conn = _connect()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT chat_id, title FROM channels ORDER BY added_at ASC")
+            cur.execute("SELECT id, name FROM categories ORDER BY id ASC")
             return [dict(row) for row in cur.fetchall()]
     finally:
         conn.close()
 
 
-def add_channel(chat_id: str, title: str = "") -> None:
+def get_category_by_id(cat_id: int) -> dict | None:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT id, name FROM categories WHERE id = %s", (cat_id,))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def add_category(name: str) -> None:
     conn = _connect()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO channels (chat_id, title)
-                VALUES (%s, %s)
-                ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title
+                INSERT INTO categories (name)
+                VALUES (%s)
+                ON CONFLICT (name) DO NOTHING
                 """,
-                (str(chat_id), title),
+                (name.strip(),),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remove_category(cat_id: int) -> str | None:
+    """Delete a category by id and move any channels in it back to DEFAULT_CATEGORY."""
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT name FROM categories WHERE id = %s", (cat_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            name = row[0]
+            cur.execute(
+                "UPDATE channels SET category = %s WHERE category = %s",
+                (DEFAULT_CATEGORY, name),
+            )
+            cur.execute("DELETE FROM categories WHERE id = %s", (cat_id,))
+        conn.commit()
+        return name
+    finally:
+        conn.close()
+
+
+# ---------- channels ----------
+
+def list_channels(category: str | None = None) -> list:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if category is not None:
+                cur.execute(
+                    """
+                    SELECT chat_id, title, COALESCE(NULLIF(category, ''), %s) AS category
+                    FROM channels
+                    WHERE COALESCE(NULLIF(category, ''), %s) = %s
+                    ORDER BY added_at ASC
+                    """,
+                    (DEFAULT_CATEGORY, DEFAULT_CATEGORY, category),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT chat_id, title, COALESCE(NULLIF(category, ''), %s) AS category
+                    FROM channels
+                    ORDER BY added_at ASC
+                    """,
+                    (DEFAULT_CATEGORY,),
+                )
+            return [dict(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def add_channel(chat_id: str, title: str = "", category: str = DEFAULT_CATEGORY) -> None:
+    cat = (category or DEFAULT_CATEGORY).strip() or DEFAULT_CATEGORY
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO channels (chat_id, title, category)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    category = EXCLUDED.category
+                """,
+                (str(chat_id), title, cat),
             )
         conn.commit()
     finally:
