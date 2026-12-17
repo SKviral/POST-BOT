@@ -84,6 +84,24 @@ def answer_callback_query(callback_query_id: str, text: str = None) -> None:
         print("TELEGRAM answerCallbackQuery FAILED:", e)
 
 
+def set_webhook(url: str) -> dict:
+    try:
+        r = _session.post(
+            f"{TELEGRAM_API}/setWebhook",
+            json={
+                "url": url,
+                "allowed_updates": ["message", "callback_query", "my_chat_member"],
+            },
+            timeout=10,
+        )
+        data = r.json()
+        print("TELEGRAM setWebhook:", data)
+        return data
+    except Exception as e:
+        print("TELEGRAM setWebhook FAILED:", e)
+        return {"ok": False, "error": str(e)}
+
+
 def inline_keyboard(rows: list) -> dict:
     """rows: list of lists of {'text': ..., 'callback_data': ...}"""
     return {"inline_keyboard": rows}

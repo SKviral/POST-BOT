@@ -1,4 +1,5 @@
 import re
+import threading
 from lib.config import ADMIN_ID
 from lib import db
 from lib.telegram_api import (
@@ -7,6 +8,7 @@ from lib.telegram_api import (
 )
 
 _BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_cron_lock = threading.Lock()
 
 
 def get_order_mode() -> str:
@@ -158,24 +160,25 @@ def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, ca
 
 
 def process_due_schedules() -> dict:
-    """Called by /api/cron to publish 1 queued post for each channel whose interval has elapsed."""
-    due = db.get_due_schedules()
-    settings = db.get_settings()
-    silent = settings.get("silent_mode", "off") == "on"
-    processed = []
-    for sched in due:
-        ch_id = sched["channel_id"]
-        post = db.get_next_scheduled_post(ch_id)
-        if not post:
-            continue
-        result = send_single_post(
-            ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo",
-            settings=settings,
-        )
-        ok = bool(result.get("ok"))
-        db.mark_scheduled_post_done(post["id"], ch_id, ok=ok)
-        processed.append({"channel_id": ch_id, "post_id": post["id"], "ok": ok, "silent": silent})
-    return {"ok": True, "count": len(processed), "silent": silent, "processed": processed}
+    """Called by background scheduler or /api/cron to publish 1 queued post per due channel."""
+    with _cron_lock:
+        due = db.get_due_schedules()
+        settings = db.get_settings()
+        silent = settings.get("silent_mode", "off") == "on"
+        processed = []
+        for sched in due:
+            ch_id = sched["channel_id"]
+            post = db.claim_next_scheduled_post(ch_id)
+            if not post:
+                continue
+            result = send_single_post(
+                ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo",
+                settings=settings,
+            )
+            ok = bool(result.get("ok"))
+            db.mark_scheduled_post_done(post["id"], ch_id, ok=ok)
+            processed.append({"channel_id": ch_id, "post_id": post["id"], "ok": ok, "silent": silent})
+        return {"ok": True, "count": len(processed), "silent": silent, "processed": processed}
 
 
 def build_post_category_keyboard() -> dict:
