@@ -49,9 +49,10 @@ def parse_interval_minutes(raw: str) -> int | None:
     return mins if mins >= 1 else None
 
 
-def build_main_menu() -> dict:
-    mode = get_order_mode()
-    silent = is_silent_mode()
+def build_main_menu(settings: dict = None) -> dict:
+    s = settings if settings is not None else db.get_settings()
+    mode = s.get("order_mode", "link_first")
+    silent = s.get("silent_mode", "off") == "on"
     return inline_keyboard([
         [{"text": "➕ চ্যানেল যোগ", "callback_data": "add_channel", "style": "success"},
          {"text": "➖ চ্যানেল বাদ", "callback_data": "remove_channel", "style": "danger"}],
@@ -74,9 +75,10 @@ VIDEO_CONFIRM = inline_keyboard([
 ])
 
 
-def help_text() -> str:
-    mode = get_order_mode()
-    silent = is_silent_mode()
+def help_text(settings: dict = None) -> str:
+    s = settings if settings is not None else db.get_settings()
+    mode = s.get("order_mode", "link_first")
+    silent = s.get("silent_mode", "off") == "on"
     if mode == "link_first":
         steps = "১. আগে লিংক পাঠাও\n২. তারপর ছবি, GIF অথবা ভিডিও পাঠাও"
     else:
@@ -91,16 +93,18 @@ def help_text() -> str:
     )
 
 
-def build_caption(link: str) -> str:
-    header = db.get_setting("header", "")
-    footer = db.get_setting("footer", "")
+def build_caption(link: str, settings: dict = None) -> str:
+    s = settings if settings is not None else db.get_settings()
+    header = s.get("header", "")
+    footer = s.get("footer", "")
     parts = [p for p in [header, link, footer] if p]
     return "\n\n".join(parts)
 
 
-def send_single_post(channel_id: str, file_id: str | None, link: str, media_type: str) -> dict:
-    caption = build_caption(link or "")
-    silent = is_silent_mode()
+def send_single_post(channel_id: str, file_id: str | None, link: str, media_type: str, settings: dict = None) -> dict:
+    s = settings if settings is not None else db.get_settings()
+    caption = build_caption(link or "", settings=s)
+    silent = s.get("silent_mode", "off") == "on"
     if media_type == "text" or not file_id:
         return send_message(channel_id, caption, disable_notification=silent)
     sender = {"photo": send_photo, "animation": send_animation, "video": send_video}[media_type]
@@ -135,10 +139,11 @@ def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, ca
             send_message(admin_chat_id, "কোনো চ্যানেল যোগ করা নেই। মেনু থেকে চ্যানেল যোগ করো।")
         return
 
-    silent = is_silent_mode()
+    settings = db.get_settings()
+    silent = settings.get("silent_mode", "off") == "on"
     sent, failed = 0, []
     for ch in channels:
-        result = send_single_post(ch["chat_id"], file_id, link, media_type)
+        result = send_single_post(ch["chat_id"], file_id, link, media_type, settings=settings)
         if result.get("ok"):
             sent += 1
         else:
@@ -155,17 +160,22 @@ def post_to_channels(admin_chat_id, file_id: str, link: str, media_type: str, ca
 def process_due_schedules() -> dict:
     """Called by /api/cron to publish 1 queued post for each channel whose interval has elapsed."""
     due = db.get_due_schedules()
+    settings = db.get_settings()
+    silent = settings.get("silent_mode", "off") == "on"
     processed = []
     for sched in due:
         ch_id = sched["channel_id"]
         post = db.get_next_scheduled_post(ch_id)
         if not post:
             continue
-        result = send_single_post(ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo")
+        result = send_single_post(
+            ch_id, post.get("file_id"), post.get("link") or "", post.get("media_type") or "photo",
+            settings=settings,
+        )
         ok = bool(result.get("ok"))
         db.mark_scheduled_post_done(post["id"], ch_id, ok=ok)
-        processed.append({"channel_id": ch_id, "post_id": post["id"], "ok": ok})
-    return {"ok": True, "count": len(processed), "processed": processed}
+        processed.append({"channel_id": ch_id, "post_id": post["id"], "ok": ok, "silent": silent})
+    return {"ok": True, "count": len(processed), "silent": silent, "processed": processed}
 
 
 def build_post_category_keyboard() -> dict:
@@ -431,8 +441,9 @@ def queue_mode_keyboard(channel_id: str) -> dict:
 
 
 def show_header_footer(chat_id) -> None:
-    header = db.get_setting("header", "(খালি)")
-    footer = db.get_setting("footer", "(খালি)")
+    s = db.get_settings()
+    header = s.get("header") or "(খালি)"
+    footer = s.get("footer") or "(খালি)"
     send_message(chat_id, f"হেডার:\n{header}\n\nফুটার:\n{footer}")
 
 
@@ -450,7 +461,8 @@ def handle_callback(cq: dict) -> None:
 
     if data == "main_menu":
         db.set_pending(chat_id, state=None, selected_category=None, schedule_channel_id=None)
-        send_message(chat_id, help_text(), reply_markup=build_main_menu())
+        s = db.get_settings()
+        send_message(chat_id, help_text(s), reply_markup=build_main_menu(s))
 
     elif data == "add_channel":
         show_add_channel_category_picker(chat_id)
@@ -666,7 +678,8 @@ def handle_callback(cq: dict) -> None:
         send_message(chat_id, status_msg, reply_markup=build_main_menu())
 
     elif data == "help":
-        send_message(chat_id, help_text(), reply_markup=build_main_menu())
+        s = db.get_settings()
+        send_message(chat_id, help_text(s), reply_markup=build_main_menu(s))
 
     elif data == "confirm_video":
         pending = db.get_pending(chat_id)
@@ -833,7 +846,8 @@ def handle_update(update: dict) -> None:
 
     if text.startswith("/start"):
         db.set_pending(chat_id, state=None, selected_category=None, schedule_channel_id=None)
-        send_message(chat_id, help_text(), reply_markup=build_main_menu())
+        s = db.get_settings()
+        send_message(chat_id, help_text(s), reply_markup=build_main_menu(s))
         return
 
     pending = db.get_pending(chat_id)

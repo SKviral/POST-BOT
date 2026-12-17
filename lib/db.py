@@ -4,6 +4,7 @@ from lib.config import DATABASE_URL
 
 DEFAULT_CATEGORY = "সাধারণ"
 
+_conn = None
 _schema_initialized = False
 _PENDING_COLUMNS = {"link", "file_id", "media_type", "state", "selected_category", "schedule_channel_id"}
 
@@ -72,43 +73,75 @@ CREATE TABLE IF NOT EXISTS detected_channels (
 """
 
 
-def _connect():
+def _close_conn() -> None:
+    global _conn
+    if _conn is not None:
+        try:
+            _conn.close()
+        except Exception:
+            pass
+        _conn = None
+
+
+def _get_conn():
+    global _conn, _schema_initialized
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL (POSTGRES_URL) is not set")
-    kwargs = {}
-    if "sslmode=" not in DATABASE_URL:
-        kwargs["sslmode"] = "require"
-    conn = psycopg2.connect(DATABASE_URL, **kwargs)
-    _ensure_schema(conn)
-    return conn
+    if _conn is None or _conn.closed != 0:
+        kwargs = {"connect_timeout": 10}
+        if "sslmode=" not in DATABASE_URL:
+            kwargs["sslmode"] = "require"
+        _conn = psycopg2.connect(DATABASE_URL, **kwargs)
+    if not _schema_initialized:
+        with _conn.cursor() as cur:
+            cur.execute(_SCHEMA_SQL)
+        _conn.commit()
+        _schema_initialized = True
+    return _conn
 
 
-def _ensure_schema(conn) -> None:
-    global _schema_initialized
-    if _schema_initialized:
-        return
-    with conn.cursor() as cur:
-        cur.execute(_SCHEMA_SQL)
-    conn.commit()
-    _schema_initialized = True
+def _run(fn, write: bool = False):
+    """Execute fn(conn) reusing the persistent connection; auto-reconnect once if Neon closed it."""
+    for attempt in range(2):
+        conn = _get_conn()
+        try:
+            result = fn(conn)
+            if write:
+                conn.commit()
+            return result
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            _close_conn()
+            if attempt == 1:
+                raise
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                _close_conn()
+            raise
 
 
 # ---------- settings (header / footer / order_mode / silent_mode) ----------
 
+def get_settings() -> dict:
+    def _q(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM settings")
+            return {k: v for k, v in cur.fetchall() if v is not None}
+    return _run(_q)
+
+
 def get_setting(key: str, default: str = "") -> str:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
             row = cur.fetchone()
         return row[0] if row and row[0] is not None else default
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def set_setting(key: str, value: str) -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -118,37 +151,30 @@ def set_setting(key: str, value: str) -> None:
                 """,
                 (key, value),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 # ---------- categories ----------
 
 def list_categories() -> list:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SELECT id, name FROM categories ORDER BY id ASC")
             return [dict(row) for row in cur.fetchall()]
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def get_category_by_id(cat_id: int) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SELECT id, name FROM categories WHERE id = %s", (cat_id,))
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def add_category(name: str) -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -158,15 +184,12 @@ def add_category(name: str) -> None:
                 """,
                 (name.strip(),),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def remove_category(cat_id: int) -> str | None:
     """Delete a category by id and move any channels in it back to DEFAULT_CATEGORY."""
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute("SELECT name FROM categories WHERE id = %s", (cat_id,))
             row = cur.fetchone()
@@ -178,17 +201,14 @@ def remove_category(cat_id: int) -> str | None:
                 (DEFAULT_CATEGORY, name),
             )
             cur.execute("DELETE FROM categories WHERE id = %s", (cat_id,))
-        conn.commit()
-        return name
-    finally:
-        conn.close()
+            return name
+    return _run(_q, write=True)
 
 
 # ---------- channels ----------
 
 def list_channels(category: str | None = None) -> list:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             if category is not None:
                 cur.execute(
@@ -210,13 +230,11 @@ def list_channels(category: str | None = None) -> list:
                     (DEFAULT_CATEGORY,),
                 )
             return [dict(row) for row in cur.fetchall()]
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def get_channel(chat_id: str) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
@@ -228,29 +246,26 @@ def get_channel(chat_id: str) -> dict | None:
             )
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def update_channel_title(chat_id: str, title: str) -> None:
     if not title:
         return
-    conn = _connect()
-    try:
+
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE channels SET title = %s WHERE chat_id = %s",
                 (title.strip(), str(chat_id)),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def add_channel(chat_id: str, title: str = "", category: str = DEFAULT_CATEGORY) -> None:
     cat = (category or DEFAULT_CATEGORY).strip() or DEFAULT_CATEGORY
-    conn = _connect()
-    try:
+
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -262,26 +277,20 @@ def add_channel(chat_id: str, title: str = "", category: str = DEFAULT_CATEGORY)
                 """,
                 (str(chat_id), (title or "").strip(), cat),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def remove_channel(chat_id: str) -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute("DELETE FROM channels WHERE chat_id = %s", (str(chat_id),))
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 # ---------- auto-detected channels (when bot is made admin) ----------
 
 def save_detected_channel(chat_id: str, title: str = "") -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -293,14 +302,11 @@ def save_detected_channel(chat_id: str, title: str = "") -> None:
                 """,
                 (str(chat_id), title or ""),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def get_detected_channel(chat_id: str) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 "SELECT chat_id, title FROM detected_channels WHERE chat_id = %s",
@@ -308,28 +314,23 @@ def get_detected_channel(chat_id: str) -> dict | None:
             )
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def delete_detected_channel(chat_id: str) -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM detected_channels WHERE chat_id = %s",
                 (str(chat_id),),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 # ---------- scheduled posts & channel schedules ----------
 
 def get_channel_schedule(channel_id: str) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 "SELECT * FROM channel_schedules WHERE channel_id = %s",
@@ -337,24 +338,22 @@ def get_channel_schedule(channel_id: str) -> dict | None:
             )
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def list_channel_schedules() -> dict:
     """Return {channel_id: schedule_dict}."""
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SELECT * FROM channel_schedules")
             return {row["channel_id"]: dict(row) for row in cur.fetchall()}
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def set_channel_schedule_interval(channel_id: str, interval_minutes: int, activate: bool = True) -> None:
-    conn = _connect()
-    try:
+    mins = int(interval_minutes)
+
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -365,17 +364,14 @@ def set_channel_schedule_interval(channel_id: str, interval_minutes: int, activa
                     is_active = EXCLUDED.is_active,
                     next_run_at = now() + (%s * interval '1 minute')
                 """,
-                (str(channel_id), int(interval_minutes), activate, int(interval_minutes), int(interval_minutes)),
+                (str(channel_id), mins, activate, mins, mins),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def toggle_channel_schedule(channel_id: str) -> bool:
     """Toggle is_active for a channel schedule; creates default 60m schedule if missing. Returns new is_active."""
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT is_active, interval_minutes FROM channel_schedules WHERE channel_id = %s",
@@ -390,38 +386,34 @@ def toggle_channel_schedule(channel_id: str) -> bool:
                     """,
                     (str(channel_id),),
                 )
-                new_state = True
+                return True
+            new_state = not row[0]
+            interval_mins = row[1]
+            if new_state:
+                cur.execute(
+                    """
+                    UPDATE channel_schedules
+                    SET is_active = TRUE,
+                        next_run_at = COALESCE(
+                            CASE WHEN next_run_at IS NOT NULL AND next_run_at > now() THEN next_run_at END,
+                            now() + (%s * interval '1 minute')
+                        )
+                    WHERE channel_id = %s
+                    """,
+                    (interval_mins, str(channel_id)),
+                )
             else:
-                new_state = not row[0]
-                interval_mins = row[1]
-                if new_state:
-                    cur.execute(
-                        """
-                        UPDATE channel_schedules
-                        SET is_active = TRUE,
-                            next_run_at = COALESCE(
-                                CASE WHEN next_run_at IS NOT NULL AND next_run_at > now() THEN next_run_at END,
-                                now() + (%s * interval '1 minute')
-                            )
-                        WHERE channel_id = %s
-                        """,
-                        (interval_mins, str(channel_id)),
-                    )
-                else:
-                    cur.execute(
-                        "UPDATE channel_schedules SET is_active = FALSE WHERE channel_id = %s",
-                        (str(channel_id),),
-                    )
-        conn.commit()
-        return new_state
-    finally:
-        conn.close()
+                cur.execute(
+                    "UPDATE channel_schedules SET is_active = FALSE WHERE channel_id = %s",
+                    (str(channel_id),),
+                )
+            return new_state
+    return _run(_q, write=True)
 
 
 def add_scheduled_post(channel_id: str, file_id: str | None, media_type: str, link: str) -> int:
     """Add a post to the channel's queue and return the new pending count for that channel."""
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -434,16 +426,12 @@ def add_scheduled_post(channel_id: str, file_id: str | None, media_type: str, li
                 "SELECT COUNT(*) FROM scheduled_posts WHERE channel_id = %s AND status = 'pending'",
                 (str(channel_id),),
             )
-            count = cur.fetchone()[0]
-        conn.commit()
-        return count
-    finally:
-        conn.close()
+            return cur.fetchone()[0]
+    return _run(_q, write=True)
 
 
 def count_pending_scheduled_posts(channel_id: str | None = None) -> dict | int:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             if channel_id is not None:
                 cur.execute(
@@ -460,29 +448,23 @@ def count_pending_scheduled_posts(channel_id: str | None = None) -> dict | int:
                 """
             )
             return {row[0]: row[1] for row in cur.fetchall()}
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def clear_scheduled_posts(channel_id: str) -> int:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM scheduled_posts WHERE channel_id = %s AND status = 'pending'",
                 (str(channel_id),),
             )
-            deleted = cur.rowcount
-        conn.commit()
-        return deleted
-    finally:
-        conn.close()
+            return cur.rowcount
+    return _run(_q, write=True)
 
 
 def get_due_schedules() -> list:
     """Return active channel schedules whose next_run_at has arrived and have at least 1 pending post."""
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
@@ -497,13 +479,11 @@ def get_due_schedules() -> list:
                 """
             )
             return [dict(row) for row in cur.fetchall()]
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def get_next_scheduled_post(channel_id: str) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
@@ -516,15 +496,14 @@ def get_next_scheduled_post(channel_id: str) -> dict | None:
             )
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def mark_scheduled_post_done(post_id: int, channel_id: str, ok: bool) -> None:
     """Mark a queued post sent/failed and advance the channel schedule's next_run_at."""
     status = "sent" if ok else "failed"
-    conn = _connect()
-    try:
+
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -543,16 +522,13 @@ def mark_scheduled_post_done(post_id: int, channel_id: str, ok: bool) -> None:
                 """,
                 (str(channel_id),),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 # ---------- pending record (link, media, and menu "waiting for text" state) ----------
 
 def get_pending(admin_chat_id: int) -> dict | None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 "SELECT * FROM pending WHERE chat_id = %s",
@@ -560,8 +536,7 @@ def get_pending(admin_chat_id: int) -> dict | None:
             )
             row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
+    return _run(_q)
 
 
 def set_pending(admin_chat_id: int, **fields) -> None:
@@ -570,8 +545,7 @@ def set_pending(admin_chat_id: int, **fields) -> None:
     if invalid:
         raise ValueError(f"Invalid pending columns: {sorted(invalid)}")
 
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             if not fields:
                 cur.execute(
@@ -598,19 +572,14 @@ def set_pending(admin_chat_id: int, **fields) -> None:
                     """,
                     [str(admin_chat_id), *vals],
                 )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
 
 
 def clear_pending(admin_chat_id: int) -> None:
-    conn = _connect()
-    try:
+    def _q(conn):
         with conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM pending WHERE chat_id = %s",
                 (str(admin_chat_id),),
             )
-        conn.commit()
-    finally:
-        conn.close()
+    _run(_q, write=True)
